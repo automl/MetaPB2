@@ -135,6 +135,7 @@ def training_plot(dataset_group: pd.DataFrame, dataset_name: str):
     """
     fig, ax = plt.subplots()
 
+    dataset_group['algorithm'] = dataset_group["trial_name"].map(lambda x: json.loads(x)['algorithm'])
     grouped = dataset_group.groupby(["algorithm"])
 
     for name, group in grouped:

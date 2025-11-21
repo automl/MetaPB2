@@ -117,7 +117,7 @@ def register_carl_env(env_name):
     MyEnv = get_carl_class(env_name)
 
     if MyEnv is None:
-        return
+        return False
 
     def env_creator(env_config):
         if 'max_episode_steps' in env_config.keys():
@@ -127,6 +127,7 @@ def register_carl_env(env_name):
             return MyEnv(env_config)
 
     register_env(env_name, env_creator)
+    return True
 
 def set_seeds(seed: int):
     random.seed(seed)

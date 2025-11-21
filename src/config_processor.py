@@ -7,6 +7,7 @@ import sys
 from collections import OrderedDict
 from pathlib import Path
 
+import gymnasium
 from ray.tune.schedulers import PopulationBasedTraining
 from ray.tune.schedulers.pb2 import PB2
 from ray.tune.search import BasicVariantGenerator
@@ -15,7 +16,10 @@ from src.algorithms.TAF_pb2 import TAF_PB2
 from src.algorithms.log_pb2 import LogPB2
 from src.algorithms.meta_prior_pb2 import MetaPriorPB2
 from src.algorithms.multi_task_pb2 import MultiTaskPB2
+from src.algorithms.lc_pb2 import LCPFNPB2
 from src.rl.env_classes import register_carl_env
+
+from src.rl.offline_environments import register_offline_env
 
 
 # when the config passed is an object instead of a filepath
@@ -60,6 +64,9 @@ def configure_experiment(config, experiment_idx, config_file):
             # remove type from dict to pass correct arguments for Scheduler
             tune_config['scheduler'].pop("type")
             tune_config['scheduler'] = LogPB2(**tune_config['scheduler'])
+        elif tune_config['scheduler']['type'].lower() == 'lcpfnpb2':
+            tune_config['scheduler'].pop("type")
+            tune_config['scheduler'] = LCPFNPB2(**tune_config['scheduler'])
         elif tune_config['scheduler']['type'].lower() == 'metapriorpb2':
             tune_config['scheduler'].pop("type")
             tune_config['scheduler']['meta_directory'] = tune_config['scheduler'][
@@ -109,7 +116,14 @@ def configure_experiment(config, experiment_idx, config_file):
     if "env" in experiment_config["param_space"]:
         env_name = experiment_config["param_space"]["env"]
         # register does nothing if the environment is not a carl env (it should already be registered in that case)
-        register_carl_env(env_name)
+        registered_env = register_carl_env(env_name)
+        if not registered_env:
+            from ray.rllib.offline.json_reader import JsonReader
+            register_offline_env(env_name)
+            data_path = str(Path(__file__).parents[1] / "data" / env_name)
+            def input_creator(ioctx):
+                return JsonReader(data_path, ioctx)
+            experiment_config["param_space"]["input"] = input_creator
 
     return experiment_config
 
@@ -152,3 +166,8 @@ def get_hp_initializer(experiment_config):
         return [param_space[hp].sample() for hp in hyperparameters]
 
     return hp_initializer
+
+
+
+
+
