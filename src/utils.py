@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import sys
 import time
 from pathlib import Path
 from typing import List, Dict, Callable
@@ -26,7 +27,11 @@ def run_configuration(path_to_experiment, run_idx):
     t0 = time.time()
     result_grid = execute_experiment(experiment_config)
     t1 = time.time()
-    visualize_agent(result_grid.get_best_result(), experiment_config, run_idx)
+    try:
+        visualize_agent(result_grid.get_best_result(), experiment_config, run_idx)
+    except Exception as e:
+        # Visualisation is cosmetic; never let it discard a completed training run.
+        print(f"visualize_agent failed ({type(e).__name__}: {e}); continuing", file=sys.stderr)
     results_metrics, experiment_config, errors = process_result_grid(result_grid, experiment_config)
     results_metrics['total_run_time'] = t1 - t0
     return results_metrics, experiment_config, errors
@@ -70,7 +75,9 @@ def visualize_agent(best_config, experiment_config, run_idx):
 
 
 def execute_experiment(experiment_config):
-    base_dir = "./ray_results/"
+    # Trailing slash is enforced: base_dir is string-concatenated below, so a value
+    # without one would silently produce e.g. "./ray_results_aliceonline/...".
+    base_dir = os.environ.get("RAY_RESULTS_BASE", "./ray_results/").rstrip("/") + "/"
     experiment_config['run_config']['local_dir'] = str(
         Path(base_dir + experiment_config['run_config']['local_dir'] + '/tmp').absolute())
     # experiment_config['run_config']['name'] += '/tmp'
