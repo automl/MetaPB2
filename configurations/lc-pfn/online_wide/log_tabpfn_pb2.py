@@ -70,6 +70,8 @@ scheduler_config_log = OrderedDict({
     "synch": True,
     # "use_hp_initializer": True,
     "custom_explore_fn" : get_float_transformer(hyperparameters),
+    # TabPFN-3.5, pinned so a TabPFN upgrade cannot silently change the surrogate. Needs a PriorLabs token.
+    "tabpfn_kwargs": {"model_version": "v3.5"},
 })
 
 tune_config = OrderedDict({

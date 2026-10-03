@@ -17,7 +17,6 @@ from src.algorithms.log_pb2 import LogPB2
 from src.algorithms.meta_prior_pb2 import MetaPriorPB2
 from src.algorithms.multi_task_pb2 import MultiTaskPB2
 from src.algorithms.lc_pb2 import LCPFNPB2
-from src.algorithms.lc_tabpfn_pb2 import LCTABPFNPB2
 from src.rl.env_classes import register_carl_env
 
 from src.rl.offline_environments import register_offline_env
@@ -68,10 +67,14 @@ def configure_experiment(config, experiment_idx, config_file):
         elif tune_config['scheduler']['type'].lower() == 'lcpfnpb2':
             tune_config['scheduler'].pop("type")
             tune_config['scheduler'] = LCPFNPB2(**tune_config['scheduler'])
+        # TabPFN schedulers are imported here, not at module level, so environments without
+        # tabpfn can still run every other scheduler.
         elif tune_config['scheduler']['type'].lower() == 'lctabpfnpb2':
+            from src.algorithms.lc_tabpfn_pb2 import LCTABPFNPB2
             tune_config['scheduler'].pop("type")
             tune_config['scheduler'] = LCTABPFNPB2(**tune_config['scheduler'])
         elif tune_config['scheduler']['type'].lower() == 'logtabpfnpb2':
+            from src.algorithms.log_tabpfn_pb2 import LOGTABPFNPB2
             tune_config['scheduler'].pop("type")
             tune_config['scheduler'] = LOGTABPFNPB2(**tune_config['scheduler'])
         elif tune_config['scheduler']['type'].lower() == 'metapriorpb2':

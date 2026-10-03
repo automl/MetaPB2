@@ -1,0 +1,18 @@
+# brax 0.9.3 predates current jax (e.g. jax.tree_map was removed later), and src/rl/env_classes.py
+# imports the brax envs eagerly. Keep the jax/brax stack at the versions that work in ali_venv
+# (ali_requirements_with_tabpfn.txt); all of these have Python 3.11 wheels.
+jax==0.4.30
+jaxlib==0.4.30
+jaxopt==0.8.5
+flax==0.8.5
+optax==0.2.4
+chex==0.1.90
+orbax-checkpoint==0.6.4
+mujoco==3.3.7
+etils==1.5.2
+ml_collections==0.1.1
+trimesh==4.9.0
+pytinyrenderer==0.0.14
+dm-tree==0.1.8
+pandas==2.3.3
+tensorboardX==2.6.4

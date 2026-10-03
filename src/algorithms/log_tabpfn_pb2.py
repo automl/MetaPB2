@@ -16,10 +16,12 @@ from ray.tune.experiment import Trial
 from ray.tune.schedulers import PopulationBasedTraining
 
 from src.algorithms.algorithm_utils import process_data, get_indices_to_logtr, get_fixed_UCB, Fixed_TV_SquaredExp, \
-    Unconstrained_Fixed_TV_SquaredExp, timing
+    Unconstrained_Fixed_TV_SquaredExp, timing, encode_pending
 
 import torch
-from tabpfn import TabPFNRegressor
+from src.algorithms.tabpfn_utils import check_tabpfn_surrogate, fit_with_pending, make_tabpfn_regressor, \
+    predict_ucb
+
 
 def import_pb2_dependencies():
     try:
@@ -156,6 +158,7 @@ def select_config(
         gp_statistics: dict,
         kernel_kwargs: dict = None,
         acquisition_kwargs: dict = None,
+        tabpfn_kwargs: dict = None,
 ):
     """Selects the next hyperparameter config to try.
 
@@ -179,6 +182,9 @@ def select_config(
     Return:
         xt: A vector of new hyperparameters.
     """
+    # newpoint is a row of a mixed-dtype frame, so it arrives as an object array; left as is, the
+    # candidates and xt inherit that dtype and np.exp on the log-scaled columns fails.
+    newpoint = np.asarray(newpoint, dtype=np.float64)
 
     indices_to_logtr = get_indices_to_logtr(bounds, log_scale_hyperparam) + num_f
     Xraw = deepcopy(Xraw)
@@ -204,38 +210,19 @@ def select_config(
 
     fixed = normalize(newpoint, oldpoints)
 
-    '''if current is not None:
-        padding = np.array([fixed for _ in range(current.shape[0])])
-        current[:, indices_to_logtr - num_f] = np.log(current[:, indices_to_logtr - num_f])
-        current = normalize(current, base_vals)
-        current = np.clip(current, 0., 1.)
-        current = np.hstack((padding, current))
+    # Configs already chosen this synchronous round; their outcomes are hallucinated in fit_with_pending.
+    pending = None if current is None else encode_pending(current, fixed, base_vals, indices_to_logtr - num_f)
 
-    if kernel_kwargs is None or 'old_gp' not in kernel_kwargs or not kernel_kwargs['old_gp']:
-        m, m1 = pb2_gp(X, y, current, kernel_kwargs)
-    else:
-        m, m1 = pb2_gp_old(X, y, current, kernel_kwargs)
-
-    if acquisition_kwargs is None:
-        acquisition_kwargs = {}
-    if 'old_acq' not in acquisition_kwargs or not acquisition_kwargs['old_acq']:
-        xt = optimize_acq(get_fixed_UCB(**acquisition_kwargs), m, m1, fixed, num_f)
-    elif 'acquisition_function' in acquisition_kwargs and acquisition_kwargs['acquisition_function'] == 'expected_improvement':
-        xt = optimize_acq(get_expected_improvement(**acquisition_kwargs), m, m1, fixed, num_f)
-    else:
-        xt = optimize_acq(UCB, m, m1, fixed, num_f)'''
-    
-    model = TabPFNRegressor(random_state=42)
+    model = make_tabpfn_regressor(tabpfn_kwargs)
     n_evals = 10_000
     rand_hp = np.random.uniform(0, 1, (n_evals, X.shape[1] - num_f))
-    x_test = np.concatenate((np.tile(fixed, (n_evals, 1)), rand_hp))
+    # Candidates share the fixed (Time, R_before) of the new point and differ in the hyperparameters.
+    x_test = np.concatenate((np.tile(fixed, (n_evals, 1)), rand_hp), axis=1)
 
-    X, y, x_test = torch.tensor(X, dtype=torch.float32), torch.tensor(y, dtype=torch.float32), torch.tensor(x_test, dtype=torch.float32)
-
-    model.fit(X, y)
-    ucb = model.predict(x_test, output_type="quantiles", quantiles=[0.84])
-    best_idx = torch.argmax(torch.tensor(np.array(ucb))).item()
-    xt = x_test[best_idx, num_f:].numpy()
+    fit_with_pending(model, X, y.ravel(), pending)
+    ucb = predict_ucb(model, x_test)   # 0.84 quantile (mean + 1 std), predicted in chunks to bound memory
+    best_idx = int(np.argmax(ucb))
+    xt = x_test[best_idx, num_f:]
 
     # convert back...
     xt = xt * (np.max(base_vals, axis=0) - np.min(base_vals, axis=0)) + np.min(
@@ -251,7 +238,7 @@ def select_config(
 
 
 def explore(data, bounds, log_scale_hyperparam, current, base, old, config, gp_statistics=None, kernel_kwargs=None,
-            acquisition_kwargs=None, hp_initializer=None):
+            acquisition_kwargs=None, hp_initializer=None, tabpfn_kwargs=None):
     """Returns next hyperparameter configuration to use.
 
     This function primarily processes the data from completed trials
@@ -277,7 +264,7 @@ def explore(data, bounds, log_scale_hyperparam, current, base, old, config, gp_s
         newpoint = df[df["Trial"] == str(base)].iloc[-1, :][["Time", "R_before"]].values
         new = select_config(X, y, current, newpoint, bounds, log_scale_hyperparam, num_f=len(t_r.columns),
                             gp_statistics=gp_statistics, kernel_kwargs=kernel_kwargs,
-                            acquisition_kwargs=acquisition_kwargs)
+                            acquisition_kwargs=acquisition_kwargs, tabpfn_kwargs=tabpfn_kwargs)
 
         new_config = config.copy()
         values = []
@@ -379,6 +366,8 @@ class LOGTABPFNPB2(PopulationBasedTraining):
         kernel_kwargs: Optional arguments to pass to the GP kernel.
         acquisition_kwargs: Optional arguments to pass to the GP acquisition function.
         hp_initializer: Optional function to initialize hyperparameters.
+        tabpfn_kwargs: Optional arguments for the TabPFN surrogate, see
+            `tabpfn_utils.make_tabpfn_regressor`. `model_version` defaults to "v3.5".
     """
 
     def __init__(
@@ -397,6 +386,7 @@ class LOGTABPFNPB2(PopulationBasedTraining):
             kernel_kwargs: Dict = None,
             acquisition_kwargs: Dict = None,
             hp_initializer: Callable = None,
+            tabpfn_kwargs: Dict = None,
     ):
 
         gpy_available, sklearn_available = import_pb2_dependencies()
@@ -424,7 +414,7 @@ class LOGTABPFNPB2(PopulationBasedTraining):
             if not isinstance(value, str):
                 raise ValueError(f"'log_scale_hyperpam' value must be a string but got {type(value)}")
 
-        super(LogPB2, self).__init__(
+        super(LOGTABPFNPB2, self).__init__(
             time_attr=time_attr,
             metric=metric,
             mode=mode,
@@ -454,6 +444,9 @@ class LOGTABPFNPB2(PopulationBasedTraining):
 
         self.hp_initializer = hp_initializer
 
+        self.tabpfn_kwargs = tabpfn_kwargs or {}
+        check_tabpfn_surrogate("LOGTABPFNPB2", self.tabpfn_kwargs)
+
         self.gp_statistics = {}
         # Current = trials running that have already re-started after reaching
         #           the checkpoint. When exploring we care if these trials
@@ -462,7 +455,7 @@ class LOGTABPFNPB2(PopulationBasedTraining):
 
     def _save_trial_state(self, state, time, result, trial):
 
-        score = super(LogPB2, self)._save_trial_state(state, time, result, trial)
+        score = super(LOGTABPFNPB2, self)._save_trial_state(state, time, result, trial)
 
         # Data logging for PB2.
 
@@ -514,7 +507,8 @@ class LOGTABPFNPB2(PopulationBasedTraining):
             self.gp_statistics,
             self.kernel_kwargs,
             self.acquisition_kwargs,
-            self.hp_initializer
+            self.hp_initializer,
+            self.tabpfn_kwargs,
         )
 
         # Important to replace the old values, since we are copying across

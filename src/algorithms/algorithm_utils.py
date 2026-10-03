@@ -8,6 +8,7 @@ from time import time
 import numpy as np
 from GPy.core import Param
 from GPy.kern import Kern
+from ray.tune.schedulers.pb2_utils import normalize
 from sklearn.metrics import pairwise_distances
 from sklearn.metrics.pairwise import euclidean_distances
 
@@ -47,6 +48,25 @@ def process_data(data, bounds):
     df = df[~df.y.isna()].reset_index(drop=True)
     df = df.sort_values(by="Time").reset_index(drop=True)
     return df
+
+
+def encode_pending(current, fixed, base_vals, log_idx, first_new_curve_id=None):
+    """Encodes the configs already chosen this round (`current`, raw HP values) like the candidates:
+    the new point's fixed features followed by log-transformed, [0, 1]-normalised HPs.
+
+    In the learning-curve format the first fixed feature is the curve id. A pending config is a new
+    run, not a continuation of the cloned curve, so pass `first_new_curve_id` (an id no curve uses
+    yet) to give each pending config its own fresh id.
+
+    Works on a copy: the scheduler keeps `current` in raw units across calls.
+    """
+    pending = np.array(current, dtype=np.float64)
+    pending[:, log_idx] = np.log(pending[:, log_idx])
+    pending = np.clip(normalize(pending, base_vals), 0., 1.)
+    pending = np.hstack((np.tile(fixed, (len(pending), 1)), pending))
+    if first_new_curve_id is not None:
+        pending[:, 0] = first_new_curve_id + np.arange(len(pending))
+    return pending
 
 
 def get_indices_to_logtr(bounds, log_scale_hyperparam):

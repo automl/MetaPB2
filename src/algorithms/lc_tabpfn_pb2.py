@@ -17,11 +17,12 @@ from ray.tune.experiment import Trial
 from ray.tune.schedulers import PopulationBasedTraining
 
 from src.algorithms.algorithm_utils import process_data, get_indices_to_logtr, get_fixed_UCB, Fixed_TV_SquaredExp, \
-    Unconstrained_Fixed_TV_SquaredExp, timing
+    Unconstrained_Fixed_TV_SquaredExp, timing, encode_pending
 
 from ifbo import PredictionResult
 
-from tabpfn import TabPFNRegressor
+from src.algorithms.tabpfn_utils import check_tabpfn_surrogate, fit_with_pending, make_tabpfn_regressor, \
+    predict_ucb
 
 def import_pb2_dependencies():
     try:
@@ -57,6 +58,7 @@ def select_config(
         log_scale_hyperparam: list,
         num_f: int = 2,
         acquisition_kwargs: dict = None,
+        tabpfn_kwargs: dict = None,
 ):
     """Selects the next hyperparameter config to try.
 
@@ -97,20 +99,30 @@ def select_config(
     X = np.concatenate((Xraw[:, :1], normalize(Xraw[:, 1:], limits)), axis=1)
     X[:, num_f:] = np.clip(X[:, num_f:], 0., 1.)
 
-    y = (yraw - yraw.min()) / (yraw.max()-yraw.min()) * 0.8 # mhh, scale that up to 80 %?
+    y_range = yraw.max() - yraw.min()
+    if y_range > 0:
+        y = (yraw - yraw.min()) / y_range * 0.8 # mhh, scale that up to 80 %?
+    else:
+        # All rewards equal (e.g. every mountain_car trial still at -200): no signal. TabPFN fits a
+        # constant target, the UCB is flat and the argmax picks a random candidate.
+        y = np.zeros_like(yraw)
 
     fixed = np.concatenate((newpoint[:1], normalize(newpoint[1:], old_lims)))
-    model = TabPFNRegressor(random_state=42)
+    # Configs already chosen this synchronous round; their outcomes are hallucinated in fit_with_pending.
+    # Each is a new run, so it gets a fresh curve id rather than the id of the curve it cloned.
+    pending = None if current is None else encode_pending(current, fixed, base_vals, indices_to_logtr - num_f,
+                                                          first_new_curve_id=X[:, 0].max() + 1)
+    model = make_tabpfn_regressor(tabpfn_kwargs)
 
     n_evals = 10_000
     rand_hp = np.random.uniform(0, 1, (n_evals, X.shape[1] - num_f))
     x_test = np.concatenate((np.tile(fixed, (n_evals, 1)), rand_hp), axis=1) # .reshape(1, X.shape[1])
-    X, y, x_test = torch.tensor(X, dtype=torch.float32), torch.tensor(y, dtype=torch.float32), torch.tensor(x_test, dtype=torch.float32)
+    X, y, x_test = X.astype(np.float32), y.astype(np.float32), x_test.astype(np.float32)
 
-    model.fit(X, y)
-    ucb = model.predict(x_test, output_type="quantiles", quantiles=[0.84])
-    best_idx = torch.argmax(torch.tensor(np.array(ucb))).item()
-    xt = x_test[best_idx, num_f:].numpy()
+    fit_with_pending(model, X, y, pending)
+    ucb = predict_ucb(model, x_test)   # 0.84 quantile (mean + 1 std), predicted in chunks to bound memory
+    best_idx = int(np.argmax(ucb))
+    xt = x_test[best_idx, num_f:]
 
     # convert back...
     xt = xt * (np.max(base_vals, axis=0) - np.min(base_vals, axis=0)) + np.min(
@@ -137,7 +149,7 @@ def lc_data_process(data, bounds):
     return df
 
 
-def explore(data, bounds, log_scale_hyperparam, current, base, old, config, hp_initializer=None):
+def explore(data, bounds, log_scale_hyperparam, current, base, old, config, hp_initializer=None, tabpfn_kwargs=None):
     """Returns next hyperparameter configuration to use.
 
     This function primarily processes the data from completed trials
@@ -154,7 +166,7 @@ def explore(data, bounds, log_scale_hyperparam, current, base, old, config, hp_i
         newpoint = df[df["Trial"] == str(base)].iloc[-1, :][["id_curves", "Time"]].values
         newpoint[1] += df["Time"].min()
         # set the new timestep
-        new = select_config(X, y, current, newpoint, bounds, log_scale_hyperparam)
+        new = select_config(X, y, current, newpoint, bounds, log_scale_hyperparam, tabpfn_kwargs=tabpfn_kwargs)
 
         new_config = config.copy()
         values = []
@@ -256,6 +268,8 @@ class LCTABPFNPB2(PopulationBasedTraining):
         kernel_kwargs: Optional arguments to pass to the GP kernel.
         acquisition_kwargs: Optional arguments to pass to the GP acquisition function.
         hp_initializer: Optional function to initialize hyperparameters.
+        tabpfn_kwargs: Optional arguments for the TabPFN surrogate, see
+            `tabpfn_utils.make_tabpfn_regressor`. `model_version` defaults to "v3.5".
     """
 
     def __init__(
@@ -274,6 +288,7 @@ class LCTABPFNPB2(PopulationBasedTraining):
             kernel_kwargs: Dict = None,
             acquisition_kwargs: Dict = None,
             hp_initializer: Callable = None,
+            tabpfn_kwargs: Dict = None,
     ):
 
         gpy_available, sklearn_available = import_pb2_dependencies()
@@ -330,6 +345,9 @@ class LCTABPFNPB2(PopulationBasedTraining):
         self.acquisition_kwargs = acquisition_kwargs
 
         self.hp_initializer = hp_initializer
+
+        self.tabpfn_kwargs = tabpfn_kwargs or {}
+        check_tabpfn_surrogate("LCTABPFNPB2", self.tabpfn_kwargs)
 
         self.gp_statistics = {}
         # Current = trials running that have already re-started after reaching
@@ -388,7 +406,8 @@ class LCTABPFNPB2(PopulationBasedTraining):
             trial_to_clone,
             trial,
             trial_to_clone.config,
-            self.hp_initializer
+            self.hp_initializer,
+            self.tabpfn_kwargs,
         )
         # Important to replace the old values, since we are copying across
         self.data = data.copy()

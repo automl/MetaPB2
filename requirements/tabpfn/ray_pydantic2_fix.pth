@@ -1,0 +1,4 @@
+# Ray 2.8.1's ray/_private/pydantic_compat.py patches these pydantic submodules right after a bare
+# `import pydantic`. Newer pydantic 2 releases load them lazily, so the dashboard and agent crash at startup.
+# Preload them in every process of the venv: copy this file into the venv's site-packages.
+import pydantic._internal._model_construction, pydantic._internal._dataclasses, pydantic.type_adapter

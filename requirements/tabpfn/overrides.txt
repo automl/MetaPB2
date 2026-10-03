@@ -1,0 +1,4 @@
+# Replaces dependency declarations that are known to be wrong (uv pip install --override).
+# GPy 1.13.1 declares scipy<1.12.0, but ifBO needs >=1.13.1 and venv/ali_venv already run
+# GPy 1.13.1 on scipy 1.13.1 without problems.
+scipy==1.13.1
