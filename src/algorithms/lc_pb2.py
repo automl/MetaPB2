@@ -17,7 +17,7 @@ from ray.tune.experiment import Trial
 from ray.tune.schedulers import PopulationBasedTraining
 
 from src.algorithms.algorithm_utils import process_data, get_indices_to_logtr, get_fixed_UCB, Fixed_TV_SquaredExp, \
-    Unconstrained_Fixed_TV_SquaredExp, timing
+    Unconstrained_Fixed_TV_SquaredExp, timing, encode_pending
 
 from ifbo import PredictionResult
 
@@ -45,6 +45,22 @@ if GPy and has_sklearn:
 )
 
 logger = logging.getLogger(__name__)
+
+
+@torch.no_grad()
+def add_hallucinated_pending(model, X, y, pending):
+    """Kriging believer for FT-PFN: adds the configs already chosen this round to the context, each with
+    FT-PFN's own mean prediction as its value, so the UCB shrinks around them and the next pick moves
+    elsewhere. `pending` rows must carry fresh curve ids (see `encode_pending`).
+
+    FTPFN.forward shifts curve ids in place, so it only ever sees copies here. It also rejects targets
+    outside [0, 1], and the mean of its bar distribution can stray past that through the tail buckets,
+    so the hallucinated values are clamped.
+    """
+    logits = model(x_train=X.clone(), y_train=y.clone(), x_test=pending.clone())
+    y_pending = model.model.criterion.mean(logits).squeeze(1).clamp(0., 1.)
+    return torch.cat((X, pending)), torch.cat((y, y_pending))
+
 
 @torch.no_grad()
 def select_config(
@@ -99,12 +115,19 @@ def select_config(
     y = (yraw - yraw.min()) / (yraw.max()-yraw.min()) * 0.8 # mhh, scale that up to 80 %?
 
     fixed = np.concatenate((newpoint[:1], normalize(newpoint[1:], old_lims)))
+    # Configs already chosen this synchronous round. Each is a new run, so it gets a fresh curve id
+    # rather than the id of the curve it cloned.
+    pending = None if current is None else encode_pending(current, fixed, base_vals, indices_to_logtr - num_f,
+                                                          first_new_curve_id=X[:, 0].max() + 1)
     model = ifbo.surrogate.FTPFN(version="0.0.1", device='cpu')
 
     n_evals = 10_000
     rand_hp = np.random.uniform(0, 1, (n_evals, X.shape[1] - num_f))
     x_test = np.concatenate((np.tile(fixed, (n_evals, 1)), rand_hp), axis=1) # .reshape(1, X.shape[1])
     X, y, x_test = torch.tensor(X, dtype=torch.float32), torch.tensor(y, dtype=torch.float32), torch.tensor(x_test, dtype=torch.float32)
+
+    if pending is not None:
+        X, y = add_hallucinated_pending(model, X, y, torch.tensor(pending, dtype=torch.float32))
 
     out = model(x_train=X, y_train=y, x_test=x_test)
     prediction_results = PredictionResult(logits=out, criterion=model.model.criterion)
